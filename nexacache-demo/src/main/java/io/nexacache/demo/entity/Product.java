@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit;
  * @author azir
  */
 @Data
-@Builder
+@Builder(toBuilder = true)
 @NoArgsConstructor
 @AllArgsConstructor
 @NexaEntity(region = "product", maxSize = 2000, ttl = 10, timeUnit = TimeUnit.MINUTES)
@@ -35,4 +35,10 @@ public class Product {
     private Integer stock;
 
     private String category;
+
+    private long version;
+
+    public Product(Long id, String name, BigDecimal price, Integer stock, String category) {
+        this(id, name, price, stock, category, 0);
+    }
 }

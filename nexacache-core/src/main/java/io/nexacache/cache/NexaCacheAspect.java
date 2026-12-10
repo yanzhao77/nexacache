@@ -38,30 +38,19 @@ public class NexaCacheAspect {
      */
     @Around("@annotation(cacheable)")
     public Object aroundCacheable(ProceedingJoinPoint pjp, NexaCacheable cacheable) throws Throwable {
+        if (CacheTransactions.active()) {
+            return pjp.proceed();
+        }
         String region = cacheable.region();
         Object cacheKey = evalSpel(cacheable.key(), pjp);
 
         CacheRegion<Object, Object> cacheRegion = registry.getRegion(region);
-        Optional<Object> cached = cacheRegion.get(cacheKey);
-        if (cached.isPresent()) {
-            log.debug("[NexaCache] @NexaCacheable 命中: region={}, key={}", region, cacheKey);
-            // 若原方法返回类型是 Optional，需包装回去
-            MethodSignature sig = (MethodSignature) pjp.getSignature();
-            if (Optional.class.isAssignableFrom(sig.getReturnType())) {
-                return cached;
-            }
-            return cached.get();
-        }
-
-        // 未命中，执行原方法
-        Object result = pjp.proceed();
-        // 自动解包 Optional（方法返回 Optional<T> 时，取出内部对象写入缓存）
-        Object toCache = (result instanceof Optional<?> opt) ? opt.orElse(null) : result;
-        if (toCache != null) {
-            cacheRegion.put(toCache);
-            log.debug("[NexaCache] @NexaCacheable 回填: region={}, key={}", region, cacheKey);
-        }
-        return result;
+        Optional<Object> value = cacheRegion.getOrLoad(cacheKey, () -> {
+            Object result = pjp.proceed();
+            return Optional.ofNullable(result instanceof Optional<?> optional ? optional.orElse(null) : result);
+        });
+        MethodSignature signature = (MethodSignature) pjp.getSignature();
+        return Optional.class.isAssignableFrom(signature.getReturnType()) ? value : value.orElse(null);
     }
 
     /**
@@ -73,6 +62,11 @@ public class NexaCacheAspect {
         Object cacheKey = evalSpel(evict.key(), pjp);
         CacheRegion<Object, Object> cacheRegion = registry.getRegion(region);
 
+        if (CacheTransactions.active()) {
+            cacheRegion.evictAfterCommit(cacheKey);
+            return pjp.proceed();
+        }
+
         if (evict.beforeInvocation()) {
             cacheRegion.evict(cacheKey);
             log.debug("[NexaCache] @NexaCacheEvict 前置驱逐: region={}, key={}", region, cacheKey);
@@ -80,10 +74,8 @@ public class NexaCacheAspect {
 
         Object result = pjp.proceed();
 
-        if (!evict.beforeInvocation()) {
-            cacheRegion.evict(cacheKey);
-            log.debug("[NexaCache] @NexaCacheEvict 后置驱逐: region={}, key={}", region, cacheKey);
-        }
+        // Also discard any old value loaded while a before-invocation eviction was in effect.
+        cacheRegion.evictAfterCommit(cacheKey);
         return result;
     }
 

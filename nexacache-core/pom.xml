@@ -12,7 +12,7 @@
 
     <artifactId>nexacache-core</artifactId>
     <name>NexaCache Core</name>
-    <description>NexaCache 核心引擎：注解、缓存管道、指针池、SPI 接口</description>
+    <description>NexaCache 核心引擎：注解、缓存区域、SPI 接口</description>
 
     <dependencies>
         <dependency>
@@ -28,6 +28,10 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-aop</artifactId>
             <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-tx</artifactId>
         </dependency>
         <dependency>
             <groupId>org.projectlombok</groupId>

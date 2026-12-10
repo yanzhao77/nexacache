@@ -12,7 +12,12 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.junit.jupiter.api.*;
 
+import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -180,6 +185,111 @@ class NexaCacheCoreTest {
             assertTrue(result.isPresent());
             assertEquals("新名称", result.get().getName());
             assertEquals(20.0, result.get().getPrice());
+        }
+
+        @Test
+        void shouldKeepNewValueAfterEvictAndPut() {
+            TestProduct previous = TestProduct.builder().id(6L).name("old").build();
+            TestProduct replacement = TestProduct.builder().id(6L).name("new").build();
+            for (int attempt = 0; attempt < 100; attempt++) {
+                region.put(previous);
+                region.evict(6L);
+                region.put(replacement);
+                assertEquals(Optional.of(replacement), region.get(6L));
+            }
+        }
+
+        @Test
+        void evictionShouldPreventAnEarlierReadFromRefillingCache() throws Exception {
+            TestProduct stale = TestProduct.builder().id(7L).name("stale").build();
+            var started = new CountDownLatch(1);
+            var finish = new CountDownLatch(1);
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                var read = executor.submit(() -> region.getOrLoad(7L, () -> {
+                    started.countDown();
+                    assertTrue(finish.await(5, TimeUnit.SECONDS));
+                    return Optional.of(stale);
+                }));
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                region.evict(7L);
+                finish.countDown();
+                assertEquals(Optional.of(stale), read.get(5, TimeUnit.SECONDS));
+                assertFalse(region.hasPointer(7L));
+            }
+        }
+
+        @Test
+        void concurrentReadersShouldShareOneLoadForTheSameKey() throws Exception {
+            TestProduct product = TestProduct.builder().id(7L).name("shared").build();
+            var started = new CountDownLatch(1);
+            var finish = new CountDownLatch(1);
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                var leader = executor.submit(() -> region.getOrLoad(7L, () -> {
+                    started.countDown();
+                    assertTrue(finish.await(5, TimeUnit.SECONDS));
+                    return Optional.of(product);
+                }));
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                var followerResult = new FutureTask<>(() -> region.getOrLoad(7L,
+                        () -> fail("A concurrent reader should join the original load")));
+                Thread follower = Thread.startVirtualThread(followerResult);
+                try {
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (follower.getState() != Thread.State.WAITING && !followerResult.isDone()
+                            && System.nanoTime() < deadline) {
+                        Thread.sleep(1);
+                    }
+                    assertEquals(Thread.State.WAITING, follower.getState());
+                } finally {
+                    finish.countDown();
+                }
+                assertEquals(Optional.of(product), leader.get(5, TimeUnit.SECONDS));
+                assertEquals(Optional.of(product), followerResult.get(5, TimeUnit.SECONDS));
+            }
+        }
+
+        @Test
+        void concurrentEvictionShouldStartAFreshLoad() throws Exception {
+            TestProduct stale = TestProduct.builder().id(7L).name("stale").build();
+            TestProduct fresh = TestProduct.builder().id(7L).name("fresh").build();
+            var started = new CountDownLatch(1);
+            var finish = new CountDownLatch(1);
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                var read = executor.submit(() -> region.getOrLoad(7L, () -> {
+                    started.countDown();
+                    assertTrue(finish.await(5, TimeUnit.SECONDS));
+                    return Optional.of(stale);
+                }));
+                try {
+                    assertTrue(started.await(5, TimeUnit.SECONDS));
+                    region.evict(7L);
+                    assertTimeoutPreemptively(Duration.ofSeconds(2), () ->
+                            assertEquals(Optional.of(fresh), region.getOrLoad(7L, () -> Optional.of(fresh))));
+                } finally {
+                    finish.countDown();
+                }
+                assertEquals(Optional.of(stale), read.get(5, TimeUnit.SECONDS));
+                assertEquals(Optional.of(fresh), region.get(7L));
+            }
+        }
+
+        @Test
+        void nestedLoadShouldNotWaitForItself() {
+            TestProduct product = TestProduct.builder().id(7L).build();
+            assertTimeoutPreemptively(Duration.ofSeconds(2), () -> assertEquals(Optional.of(product),
+                    region.getOrLoad(7L, () -> region.getOrLoad(7L, () -> Optional.of(product)))));
+            assertEquals(Optional.of(product), region.get(7L));
+        }
+
+        @Test
+        void bulkCacheShouldPreserveInputOrderAndUseLastValueForDuplicateKeys() {
+            TestProduct first = TestProduct.builder().id(1L).name("old").build();
+            TestProduct replacement = TestProduct.builder().id(1L).name("new").build();
+            TestProduct other = TestProduct.builder().id(2L).build();
+            region.warmUp(List.of(first, other, replacement));
+            var result = region.getAll(List.of(2L, 999L, 1L, 2L));
+            assertEquals(List.of(other, replacement, other), result);
+            assertThrows(UnsupportedOperationException.class, () -> result.add(first));
         }
     }
 

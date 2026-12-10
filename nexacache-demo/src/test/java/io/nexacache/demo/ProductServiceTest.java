@@ -1,13 +1,31 @@
 package io.nexacache.demo;
 
+import io.nexacache.annotation.NexaCacheEvict;
+import io.nexacache.annotation.NexaCacheable;
+import io.nexacache.adapter.mybatis.AbstractMyBatisAccessor;
 import io.nexacache.api.NexaTemplate;
 import io.nexacache.demo.entity.Product;
+import io.nexacache.demo.mapper.ProductMapper;
 import io.nexacache.demo.service.ProductService;
+import io.nexacache.exception.NexaCacheException;
 import io.nexacache.recordset.RecordSetSession;
+import org.apache.ibatis.annotations.CacheNamespace;
+import org.apache.ibatis.annotations.Select;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Import;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.Optional;
 
@@ -27,10 +45,59 @@ import static org.assertj.core.api.Assertions.*;
  * </ul>
  */
 @DisplayName("ProductService 集成测试")
+@Import(ProductServiceTest.TransactionalQueries.class)
 class ProductServiceTest extends BaseTest {
 
     @Autowired
     private ProductService productService;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
+    @Autowired
+    private TransactionalQueries transactionalQueries;
+
+    @Autowired
+    private SqlSessionTemplate sqlSession;
+
+    @CacheNamespace(readWrite = false)
+    public interface CachedProductMapper {
+        @Select("SELECT * FROM product WHERE id = #{id}")
+        Product selectById(Long id);
+    }
+
+    static class TransactionalQueries {
+        private final ProductMapper mapper;
+
+        TransactionalQueries(ProductMapper mapper) {
+            this.mapper = mapper;
+        }
+
+        @Transactional
+        @NexaCacheable(region = "product", key = "#id")
+        public Product select(Long id) {
+            return mapper.selectById(id);
+        }
+
+        @Transactional
+        @NexaCacheEvict(region = "product", key = "#product.id", beforeInvocation = true)
+        public void updateThenRollback(Product product) {
+            mapper.updateById(product);
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+        }
+
+        @NexaCacheEvict(region = "product", key = "#product.id")
+        public void updateThenThrow(Product product) throws IOException {
+            mapper.updateById(product);
+            throw new IOException("after update");
+        }
+
+        @Transactional
+        @NexaCacheEvict(region = "product", key = "#product.id")
+        public void transactionalUpdateThenThrow(Product product) throws IOException {
+            updateThenThrow(product);
+        }
+    }
 
     // ─────────────────────────────────────────────
     // 辅助方法
@@ -47,6 +114,287 @@ class ProductServiceTest extends BaseTest {
 
     private Product saveAndGet(String name, double price, int stock, String category) {
         return productService.create(buildProduct(name, price, stock, category));
+    }
+
+    @Test
+    void updateOfMissingRowShouldFailWithoutCreatingCacheEntry() {
+        var ops = nexaTemplate.<Product, Long>opsForEntity(Product.class);
+        Product missing = buildProduct("missing", 1, 1, "test");
+        missing.setId(999L);
+        assertThatThrownBy(() -> ops.save(missing))
+                .isInstanceOf(NexaCacheException.DataAccessException.class);
+        assertThat(ops.findById(999L)).isEmpty();
+    }
+
+    @Test
+    void transactionShouldReadItsWritesAndPreserveCacheOnRollback() {
+        Product saved = saveAndGet("committed", 1, 1, "test");
+        Long id = saved.getId();
+        var ops = nexaTemplate.<Product, Long>opsForEntity(Product.class);
+        Product changed = saved.toBuilder().stock(2).build();
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            ops.save(changed);
+            assertThat(productService.findById(id).orElseThrow().getStock()).isEqualTo(2);
+            ops.load(changed);
+            ops.warmUp(List.of(changed));
+            status.setRollbackOnly();
+        });
+
+        assertThat(ops.hasPointer(id)).isTrue();
+        assertThat(productService.findById(id).orElseThrow().getStock()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject("SELECT stock FROM product WHERE id=?", Integer.class, id))
+                .isEqualTo(1);
+    }
+
+    @Test
+    void commitShouldInvalidateSharedCache() {
+        Product saved = saveAndGet("committed", 1, 1, "test");
+        Long id = saved.getId();
+        var ops = nexaTemplate.<Product, Long>opsForEntity(Product.class);
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            productService.update(saved.toBuilder().stock(2).build());
+            assertThat(ops.hasPointer(id)).isTrue();
+        });
+
+        assertThat(ops.hasPointer(id)).isFalse();
+        assertThat(ops.findById(id).orElseThrow().getStock()).isEqualTo(2);
+    }
+
+    @Test
+    void transactionalCacheAnnotationsShouldHonorTransactionOnTheSameMethod() {
+        Product saved = saveAndGet("committed", 1, 1, "test");
+        Long id = saved.getId();
+        var ops = nexaTemplate.<Product, Long>opsForEntity(Product.class);
+
+        transactionalQueries.updateThenRollback(saved.toBuilder().stock(2).build());
+        assertThat(ops.hasPointer(id)).isTrue();
+        assertThat(ops.findById(id).orElseThrow().getStock()).isEqualTo(1);
+
+        jdbcTemplate.update("UPDATE product SET stock=3, version=version+1 WHERE id=?", id);
+        assertThat(transactionalQueries.select(id).getStock()).isEqualTo(3);
+        assertThat(ops.findById(id).orElseThrow().getStock()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void evictionAfterHandledExceptionShouldFollowTransactionOutcome(boolean rollback) {
+        Product saved = saveAndGet("original", 1, 1, "test");
+        Long id = saved.getId();
+        var ops = nexaTemplate.<Product, Long>opsForEntity(Product.class);
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            assertThatThrownBy(() -> transactionalQueries.updateThenThrow(saved.toBuilder().stock(2).build()))
+                    .isInstanceOf(IOException.class);
+            assertThat(ops.hasPointer(id)).isTrue();
+            if (rollback) {
+                status.setRollbackOnly();
+            }
+        });
+
+        assertThat(ops.hasPointer(id)).isEqualTo(rollback);
+        assertThat(ops.findById(id).orElseThrow().getStock()).isEqualTo(rollback ? 1 : 2);
+    }
+
+    @Test
+    void evictionShouldFollowCommitWhenTheSameAnnotatedMethodThrows() {
+        Product saved = saveAndGet("original", 1, 1, "test");
+        var ops = nexaTemplate.<Product, Long>opsForEntity(Product.class);
+
+        assertThatThrownBy(() -> transactionalQueries.transactionalUpdateThenThrow(saved.toBuilder().stock(2).build()))
+                .isInstanceOf(IOException.class);
+
+        assertThat(ops.hasPointer(saved.getId())).isFalse();
+        assertThat(ops.findById(saved.getId()).orElseThrow().getStock()).isEqualTo(2);
+    }
+
+    @Test
+    void savepointRollbackShouldRefreshSingleAndBatchQueries() {
+        Product saved = saveAndGet("original", 1, 1, "test");
+        Long id = saved.getId();
+        var ops = nexaTemplate.<Product, Long>opsForEntity(Product.class);
+        var outer = new TransactionTemplate(transactionManager);
+        var nested = new TransactionTemplate(transactionManager);
+        nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+
+        outer.executeWithoutResult(outerStatus -> {
+            nested.executeWithoutResult(status -> {
+                ops.save(saved.toBuilder().stock(2).build());
+                assertThat(ops.findById(id).orElseThrow().getStock()).isEqualTo(2);
+                assertThat(productService.findAll()).extracting(Product::getStock).containsExactly(2);
+                status.setRollbackOnly();
+            });
+            assertThat(ops.findById(id).orElseThrow().getStock()).isEqualTo(1);
+            assertThat(productService.findAll()).extracting(Product::getStock).containsExactly(1);
+        });
+    }
+
+    @Test
+    void findAllShouldReturnEveryPersistedProduct() {
+        assertThat(productService.findAll()).isEmpty();
+        Long first = saveAndGet("first", 1, 1, "test").getId();
+        Long second = saveAndGet("second", 2, 2, "test").getId();
+
+        assertThat(productService.findAll()).extracting(Product::getId).containsExactlyInAnyOrder(first, second);
+    }
+
+    @Test
+    void competingSessionsShouldKeepSeparateRowsAndRejectStaleRewrite() {
+        Long id = saveAndGet("product", 1, 1, "test").getId();
+        try (var first = nexaTemplate.<Product, Long>opsForRecordSet(Product.class);
+             var second = nexaTemplate.<Product, Long>opsForRecordSet(Product.class)) {
+            Product a = first.start(id).read().orElseThrow();
+            Product b = second.start(id).read().orElseThrow();
+            a.setStock(2);
+            assertThat(b.getStock()).isEqualTo(1);
+            assertThat(productService.findById(id).orElseThrow().getStock()).isEqualTo(1);
+            first.rewrite(a);
+            nexaTemplate.<Product, Long>opsForEntity(Product.class).evict(id);
+            b.setStock(3);
+            assertThatThrownBy(() -> second.rewrite(b)).isInstanceOf(ConcurrentModificationException.class);
+            assertThat(productService.findById(id).orElseThrow().getStock()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void rolledBackRewriteShouldNotAllowDetachedEntityToOverwriteLaterCommit() {
+        Product saved = saveAndGet("original", 1, 1, "test");
+        var ops = nexaTemplate.<Product, Long>opsForEntity(Product.class);
+        try (var rs = nexaTemplate.<Product, Long>opsForRecordSet(Product.class);
+             var retry = nexaTemplate.<Product, Long>opsForRecordSet(Product.class)) {
+            Product draft = rs.start(saved.getId()).read().orElseThrow();
+            draft.setStock(10);
+            new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                rs.rewrite(draft);
+                assertThat(draft.getVersion()).isZero();
+                status.setRollbackOnly();
+            });
+            ops.save(saved.toBuilder().stock(20).build());
+            assertThatThrownBy(() -> retry.rewrite(draft)).isInstanceOf(ConcurrentModificationException.class);
+            assertThat(ops.findById(saved.getId()).orElseThrow().getStock()).isEqualTo(20);
+        }
+    }
+
+    @Test
+    void onlyCommittedRewriteShouldPublishVersionAcrossSavepoints() {
+        Product saved = saveAndGet("original", 1, 1, "test");
+        var outer = new TransactionTemplate(transactionManager);
+        var nested = new TransactionTemplate(transactionManager);
+        nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        try (var rs = nexaTemplate.<Product, Long>opsForRecordSet(Product.class);
+             var inner = nexaTemplate.<Product, Long>opsForRecordSet(Product.class)) {
+            Product draft = rs.start(saved.getId()).read().orElseThrow();
+            draft.setStock(2);
+            Product rolledBack = draft.toBuilder().version(1).stock(3).build();
+            outer.executeWithoutResult(status -> {
+                rs.rewrite(draft);
+                assertThat(draft.getVersion()).isZero();
+                nested.executeWithoutResult(savepoint -> {
+                    inner.rewrite(rolledBack);
+                    savepoint.setRollbackOnly();
+                });
+                assertThat(rs.read().orElseThrow().getStock()).isEqualTo(2);
+            });
+            assertThat(rolledBack.getVersion()).isEqualTo(1);
+            assertThat(draft.getVersion()).isEqualTo(1);
+            assertThat(rs.read().orElseThrow().getVersion()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void adapterReadsShouldNotPublishRolledBackResultsToNamespaceCache() {
+        sqlSession.getConfiguration().addMapper(CachedProductMapper.class);
+        var accessor = new AbstractMyBatisAccessor<Product, Long>(sqlSession, Product.class, CachedProductMapper.class) {};
+        var outer = new TransactionTemplate(transactionManager);
+        var nested = new TransactionTemplate(transactionManager);
+        nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        Long id = saveAndGet("original", 1, 1, "test").getId();
+
+        outer.executeWithoutResult(status -> nested.executeWithoutResult(savepoint -> {
+            jdbcTemplate.update("UPDATE product SET stock=2 WHERE id=?", id);
+            assertThat(accessor.findById(id).orElseThrow().getStock()).isEqualTo(2);
+            savepoint.setRollbackOnly();
+        }));
+        assertThat(accessor.findById(id).orElseThrow().getStock()).isEqualTo(1);
+
+        var direct = sqlSession.getMapper(CachedProductMapper.class);
+        assertThat(direct.selectById(id).getStock()).isEqualTo(1);
+        jdbcTemplate.update("UPDATE product SET stock=3 WHERE id=?", id);
+        assertThat(direct.selectById(id).getStock()).isEqualTo(1);
+        assertThat(accessor.findById(id).orElseThrow().getStock()).isEqualTo(3);
+    }
+
+    @Test
+    void transactionShouldTraverseAndUpdateTheOpenSnapshot() {
+        Product saved = saveAndGet("original", 1, 1, "test");
+        saveAndGet("another", 1, 2, "test");
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            try (var rs = nexaTemplate.<Product, Long>opsForRecordSet(Product.class)) {
+                rs.openAll();
+                jdbcTemplate.update("UPDATE product SET stock=10 WHERE id=?", saved.getId());
+                Product row = rs.current().orElseThrow();
+                assertThat(row.getId()).isEqualTo(saved.getId());
+                assertThat(row.getStock()).isEqualTo(1);
+                row.setStock(4);
+                rs.rewrite(row);
+                assertThat(rs.current().orElseThrow().getStock()).isEqualTo(4);
+                rs.delete();
+                assertThat(rs.size()).isEqualTo(1);
+                assertThat(rs.current().orElseThrow().getName()).isEqualTo("another");
+            }
+        });
+    }
+
+    @Test
+    void savepointRollbackShouldDiscardRecordSetVersion() {
+        Long id = saveAndGet("original", 1, 1, "test").getId();
+        var outer = new TransactionTemplate(transactionManager);
+        var nested = new TransactionTemplate(transactionManager);
+        nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+
+        try (var rs = nexaTemplate.<Product, Long>opsForRecordSet(Product.class)) {
+            outer.executeWithoutResult(outerStatus -> {
+                nested.executeWithoutResult(status -> {
+                    Product updated = rs.start(id).read().orElseThrow();
+                    updated.setStock(2);
+                    rs.rewrite(updated);
+                    status.setRollbackOnly();
+                });
+                assertThatThrownBy(rs::read).isInstanceOf(IllegalStateException.class);
+            });
+        }
+        var persisted = nexaTemplate.<Product, Long>opsForEntity(Product.class).findById(id).orElseThrow();
+        assertThat(persisted.getVersion()).isZero();
+        assertThat(persisted.getStock()).isEqualTo(1);
+    }
+
+    @Test
+    void openAllShouldVisitTheOnlyRow() {
+        Long id = saveAndGet("only row", 1, 1, "test").getId();
+        try (var rs = nexaTemplate.<Product, Long>opsForRecordSet(Product.class)) {
+            rs.openAll();
+            assertThat(rs.isValid()).isTrue();
+            assertThat(rs.current().orElseThrow().getId()).isEqualTo(id);
+            assertThat(rs.next()).isFalse();
+        }
+    }
+
+    @Test
+    void schemaUpgradeShouldPreserveExistingRowsAndVersions() {
+        jdbcTemplate.execute("DROP TABLE product");
+        jdbcTemplate.execute("""
+                CREATE TABLE product (
+                    id INTEGER PRIMARY KEY, name TEXT, price REAL, stock INTEGER, category TEXT
+                )
+                """);
+        jdbcTemplate.update("INSERT INTO product (id, name, price, stock) VALUES (1, 'existing', 4, 2)");
+        productSchema.initialize();
+        assertThat(productService.findById(1L).orElseThrow().getVersion()).isZero();
+        jdbcTemplate.update("UPDATE product SET version=5 WHERE id=1");
+        productSchema.initialize();
+        assertThat(jdbcTemplate.queryForObject("SELECT version FROM product WHERE id=1", Long.class)).isEqualTo(5L);
+        assertThat(jdbcTemplate.queryForObject("SELECT name FROM product WHERE id=1", String.class)).isEqualTo("existing");
     }
 
     // ─────────────────────────────────────────────

@@ -30,17 +30,17 @@
 
 ## 🪪 About
 
-**NexaCache** 是一个面向 Spring Boot 应用的**进程内本地缓存框架**，在应用层与数据库之间构建双层指针缓存体系，将高频访问数据常驻 JVM 堆内存，缓存命中时读取延迟可达微秒级，显著降低数据库 I/O 压力。
+**NexaCache** 是一个面向 Spring Boot 应用的**进程内本地缓存框架**，使用 Caffeine 将高频访问数据保存在 JVM 堆内存中，减少数据库 I/O。
 
 与引入 Redis 相比，NexaCache 无需额外部署任何外部服务，没有网络序列化开销，适合对延迟极度敏感、希望保持架构简洁的单机或小规模集群场景。
 
 **v2.0.0 核心技术特点：**
-- **全面拥抱 JDK 25**：引入 Record、Virtual Threads、Stream Gatherers、Pattern Matching 等最新语言特性
+- **JDK 25**：使用 Record、Scoped Values 和 Pattern Matching
 - **Spring Boot 3.5.3 + Spring Framework 6.2.x**：全栈升级至最新稳定版，获得最新安全补丁与性能优化
 - 缓存引擎基于 [Caffeine 3.2.0](https://github.com/ben-manes/caffeine)，支持 LRU 淘汰与 TTL 过期
 - 持久层通过 `DataAccessor` SPI 接口与 ORM 完全解耦，内置 MyBatis 适配器
 - 支持注解声明式（`@NexaCacheable` / `@NexaCacheEvict`）和编程式（`NexaTemplate`）两套 API
-- 高级记录集 API 支持数据库游标风格的逐条操作与无侵入乐观锁
+- 高级记录集 API 支持数据库游标风格的逐条操作，适配器可接入数据库版本校验
 - 提供 Spring Boot Starter，引入依赖即可开箱使用
 
 ---
@@ -52,8 +52,7 @@ NexaCache v2.0.0 已全面重构，深度融合 JDK 25 的现代语言特性，�
 | JDK 25 特性 | NexaCache 应用场景 | 带来的优势 |
 |---|---|---|
 | **Record Classes (JEP 395)** | `EntityMeta` 重构为 Record | 不可变数据载体，自动生成 equals/hashCode，内存占用更小 |
-| **Virtual Threads (JEP 444)** | `CacheRegion.warmUp()` 并发预热 | 轻量级线程极大提升大批量数据预热时的吞吐量 |
-| **Stream Gatherers (JEP 461)** | `CacheRegion.getAll()` 分批查询 | 使用 `windowFixed` 实现优雅的流式分批处理，替代传统 for 循环 |
+| **Scoped Values** | 缓存加载、MyBatis 适配器查询 | 限定嵌套加载及二级缓存绕过的作用域 |
 | **Pattern Matching (JEP 394)** | `AbstractMyBatisAccessor` 方法调用 | 简化类型检查与强转，使反射调用更加安全简洁 |
 | **Sealed Classes (JEP 409)** | `NexaCacheException` 异常体系 | 限制异常子类，配合 switch 表达式实现穷尽的异常处理 |
 | **Switch Expressions (JEP 361)** | 方法路由与异常处理 | 替代繁琐的 if-else 链，代码逻辑更清晰 |
@@ -63,13 +62,13 @@ NexaCache v2.0.0 已全面重构，深度融合 JDK 25 的现代语言特性，�
 
 ## 💡 这是什么？
 
-**NexaCache** 是一个专为关系型数据库设计的**本地内存缓存加速框架**。它在应用层与数据库之间构建了一套**双层指针缓存体系**，将高频数据常驻 JVM 堆内存，大幅削减数据库 I/O 压力。
+**NexaCache** 是一个专为关系型数据库设计的**本地内存缓存加速框架**。每个实体区域由 Caffeine 管理缓存键、实体、容量和过期时间。
 
 与 Spring Cache + Redis 方案不同，NexaCache 专注于**进程内极速访问**，无需网络序列化开销，适合对延迟极度敏感的核心业务场景。
 
 ```
 传统方案：  业务代码  →  数据库（每次 I/O）
-NexaCache：业务代码  →  指针层（O(1) 内存查找）  →  数据层（Caffeine）  →  数据库（仅未命中时）
+NexaCache：业务代码  →  Caffeine 缓存区域  →  数据库（缓存未命中或事务内查询）
 ```
 
 ---
@@ -79,7 +78,7 @@ NexaCache：业务代码  →  指针层（O(1) 内存查找）  →  数据层�
 | 特性 | 说明 |
 |---|---|
 | **零代码侵入** | 实体类无需继承任何基类，纯 POJO + 注解即可接入 |
-| **双层缓存架构** | `ConcurrentHashMap` 指针层 + `Caffeine` 数据层，兼顾速度与容量管理 |
+| **缓存区域** | 按实体分区，使用 Caffeine 管理容量和过期时间 |
 | **注解声明式缓存** | `@NexaCacheable` / `@NexaCacheEvict` 自动拦截，业务代码无感知 |
 | **编程式 API** | `NexaTemplate` 门面，风格类似 `RedisTemplate`，精细控制每一步操作 |
 | **SPI 适配解耦** | 核心引擎与 ORM 框架解耦，内置 MyBatis 适配器，可扩展 JPA 等 |
@@ -107,15 +106,15 @@ NexaCache 采用**微内核 + SPI 插件**架构，分为四个层次：
 └──────────┬─────────────────────────────┬────────────────┘
            │                             │
 ┌──────────▼──────────┐     ┌────────────▼───────────────┐
-│     双层缓存区域      │     │      DataAccessor SPI      │
+│     Caffeine 缓存    │     │      DataAccessor SPI      │
 │                     │     │                            │
 │  ┌───────────────┐  │     │  ┌─────────────────────┐  │
-│  │  指针层        │  │     │  │  MyBatis Adapter    │  │
-│  │ ConcurrentMap │  │     │  └─────────────────────┘  │
+│  │  缓存键        │  │     │  │  MyBatis Adapter    │  │
+│  │  region:id    │  │     │  └─────────────────────┘  │
 │  └───────────────┘  │     │  ┌─────────────────────┐  │
 │  ┌───────────────┐  │     │  │  JPA Adapter (扩展)  │  │
-│  │  数据层        │  │     │  └─────────────────────┘  │
-│  │   Caffeine    │  │     └────────────┬───────────────┘
+│  │  实体          │  │     │  └─────────────────────┘  │
+│  │  容量 / TTL   │  │     └────────────┬───────────────┘
 │  └───────────────┘  │                  │
 └─────────────────────┘     ┌────────────▼───────────────┐
                             │         数据库              │
@@ -123,25 +122,11 @@ NexaCache 采用**微内核 + SPI 插件**架构，分为四个层次：
                             └────────────────────────────┘
 ```
 
-### 双层缓存工作原理
+### 缓存与事务
 
-**写入流程（PUT）：**
-```
-entity.save()
-  ├── 1. 持久化到数据库（INSERT / UPDATE）
-  ├── 2. 将实体写入 Caffeine 数据层（key = region:id）
-  └── 3. 在 ConcurrentHashMap 指针层登记指针（O(1)）
-```
+普通查询优先读取 Caffeine。同一键未命中时，并发请求共享一次加载。同一个键在查库期间被驱逐或更新时，本次查询会跳过回填，后续请求可重新加载。新增和更新必须成功写入一行，才会更新或驱逐缓存。批量预热中有重复主键时，以最后一个实体为准。
 
-**读取流程（GET）：**
-```
-entity.findById(id)
-  ├── 1. 查询指针层（O(1)，极速判断是否缓存命中）
-  │     ├── 指针不存在 → 直接查数据库 → 回填缓存 → 返回
-  │     └── 指针存在 → 查 Caffeine 数据层
-  │           ├── 数据存在 → 直接返回（无 DB 访问）
-  │           └── 数据已过期 → 清理孤立指针 → 查数据库 → 回填
-```
+Spring 事务内的查库操作绕过 Caffeine。MyBatis 适配器查询绕过 Mapper 二级缓存，并在保存点回滚时清理当前会话的一级缓存。成功写入后，缓存条目在事务提交时驱逐，下一次查询重新加载。回滚时保留提交前的缓存。事务内的显式预热也只登记提交后的驱逐。`@NexaCacheEvict(beforeInvocation = true)` 在事务外先驱逐，方法成功返回后再清理执行期间的回填。
 
 ---
 
@@ -297,9 +282,9 @@ long size = ops.cacheSize();
 借鉴数据库游标思想，适合需要逐条遍历或并发控制的场景。
 
 ```java
-// START + REWRITE：加载记录并使用乐观锁更新
+// START + REWRITE：ProductAccessor 支持数据库乐观锁
 try (RecordSetSession<Product, Long> rs = nexaTemplate.opsForRecordSet(Product.class)) {
-    rs.start(1L); // 将记录加载到缓存并记录版本快照
+    rs.start(1L); // 打开单条记录并记录版本
     Product p = rs.read().orElseThrow();
     
     p.setPrice(new BigDecimal("199.9"));
@@ -310,7 +295,7 @@ try (RecordSetSession<Product, Long> rs = nexaTemplate.opsForRecordSet(Product.c
 // OPEN + 游标遍历
 try (RecordSetSession<Product, Long> rs = nexaTemplate.opsForRecordSet(Product.class)) {
     rs.openAll(); // 批量加载并打开游标
-    while (rs.next()) {
+    for (; rs.isValid(); rs.next()) {
         Product cur = rs.current().orElseThrow();
         System.out.println(cur.getName());
     }
@@ -357,11 +342,11 @@ logging:
 | 方法 | 说明 |
 |---|---|
 | `findById(ID id)` | 优先查缓存，未命中则查库并回填，返回 `Optional<T>` |
-| `save(T entity)` | 主键为 null 则 INSERT，否则 UPDATE，并同步更新缓存 |
-| `deleteById(ID id)` | 删除数据库记录，并同步驱逐缓存 |
+| `save(T entity)` | 主键为 null 则 INSERT，否则 UPDATE。事务内在提交后驱逐缓存 |
+| `deleteById(ID id)` | 删除数据库记录。事务内在提交后驱逐缓存 |
 | `load(T entity)` | 仅将实体写入缓存（不操作数据库），用于缓存预热 |
 | `evict(ID id)` | 仅驱逐缓存（不操作数据库） |
-| `hasPointer(ID id)` | 判断指针层是否存在该主键 |
+| `hasPointer(ID id)` | 判断该主键的缓存条目是否存在 |
 | `cacheSize()` | 返回当前缓存区域的估算条目数 |
 
 ### `RecordSetSession<T, ID>` 方法（记录集高级 API）
@@ -370,17 +355,17 @@ logging:
 
 | 方法 | 操作语义 | 说明 |
 |---|---|---|
-| `start(ID id)` | START | 将单条记录加载到缓存并记录版本快照（乐观锁基准） |
-| `open(List<T>)` | OPEN | 批量加载指定记录列表并打开游标 |
+| `start(ID id)` | START | 打开单条记录，版本化适配器会记录乐观锁基准 |
+| `open(List<T>)` | OPEN | 将指定记录加载到会话，游标指向第一条 |
 | `openAll()` | OPEN ALL | 从数据库查询全部记录并打开游标 |
 | `read()` | READ | 读取 `start()` 加载的单条记录 |
-| `current()` | CURRENT | 读取游标当前指向的记录 |
+| `current()` | CURRENT | 读取打开游标时加载的会话快照，包含当前会话后续的更新和删除 |
 | `next()` | FETCH NEXT | 游标前移，返回是否移动成功 |
 | `prev()` | FETCH PRIOR | 游标后移，返回是否移动成功 |
 | `first()` | FETCH FIRST | 游标移到第一条 |
 | `last()` | FETCH LAST | 游标移到最后一条 |
 | `write(T entity)` | WRITE | 新增记录（持久化 + 写缓存） |
-| `rewrite(T entity)` | REWRITE | 更新记录（含乐观锁校验，冲突时抛 `ConcurrentModificationException`） |
+| `rewrite(T entity)` | REWRITE | 更新记录。版本化适配器遇到冲突时抛出 `ConcurrentModificationException` |
 | `delete()` | DELETE | 删除游标当前记录（数据库 + 缓存同步） |
 | `deleteById(ID id)` | DELETE BY ID | 按主键删除记录 |
 | `size()` | — | 返回当前记录集条目数 |
@@ -388,6 +373,12 @@ logging:
 | `close()` | CLOSE | 关闭记录集，释放游标资源 |
 
 ---
+
+### 接入乐观锁
+
+实现 `VersionedDataAccessor` 的适配器负责为实体提供副本，并按主键和预期版本执行原子更新。事务内的 `rewrite()` 使用会话中的版本，提交后可通过 `setCommittedVersion()` 同步调用方实体。普通更新也必须递增数据库版本。使用普通 `DataAccessor` 的实体执行普通更新，会校验影响行数。带版本实体通过普通 `save()` 更新后，可重新查询获取最新版本。
+
+Demo 启动时会为已有的 SQLite `product` 表新增 `version INTEGER NOT NULL DEFAULT 0`，保留已有数据。新表直接包含该字段。其他持久层接入版本校验时需要先迁移对应表结构。
 
 ## 📊 性能基准
 
@@ -400,7 +391,7 @@ logging:
 | **INSERT** | 100 次 | ~92 ms | ~0.92 ms | 持久化 + 写缓存 |
 | **UPDATE** | 1,000 次 | ~550 ms | ~0.55 ms | 持久化 + 驱逐旧缓存 |
 | **DELETE** | 1,000 次 | ~415 ms | ~0.42 ms | 持久化 + 驱逐缓存 |
-| **缓存预热（load）** | 10,000 次 | ~120 ms | **~12 µs** | 虚拟线程并发预热，极速 |
+| **缓存预热（load）** | 10,000 次 | ~120 ms | **~12 µs** | 该版本报告中的历史数据 |
 
 > 缓存命中时，读取延迟约为直接查库的 **300-500 倍**提升。相比 v1.1.0（JDK 21），v2.0.0 在 JDK 25 下各项操作平均性能提升约 **13%**。
 
@@ -414,7 +405,7 @@ nexacache/
 │   └── io.nexacache
 │       ├── annotation/                 # @NexaEntity @NexaId @NexaCacheable @NexaCacheEvict
 │       ├── api/                        # NexaTemplate 门面 API
-│       ├── cache/                      # CacheRegion（双层缓存）CacheRegistry CacheAspect
+│       ├── cache/                      # CacheRegion CacheRegistry CacheAspect
 │       ├── domain/                     # EntityMeta（Record 类，MethodHandle 加速）
 │       ├── exception/                  # NexaCacheException（Sealed Classes 体系）
 │       └── spi/                        # DataAccessor 接口定义

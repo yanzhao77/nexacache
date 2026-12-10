@@ -235,6 +235,16 @@ public class NexaCacheBenchmark {
         bh.consume(region.size());
     }
 
+    @Benchmark
+    public List<Product> batchGet100() {
+        return region.getAll(idList100);
+    }
+
+    @Benchmark
+    public void warmUp100() {
+        region.warmUp(products100);
+    }
+
     // ===================== main 入口 =====================
 
     public static void main(String[] args) throws RunnerException {

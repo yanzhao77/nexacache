@@ -1,13 +1,18 @@
 package io.nexacache.recordset;
 
 import io.nexacache.cache.CacheRegion;
+import io.nexacache.cache.CacheTransactions;
 import io.nexacache.exception.NexaCacheException;
 import io.nexacache.spi.DataAccessor;
+import io.nexacache.spi.VersionedDataAccessor;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
 
 /**
  * 记录集会话，提供数据库游标风格的高级操作 API。
@@ -26,7 +31,7 @@ import java.util.stream.Collectors;
  *
  *     // OPEN：打开批量游标
  *     rs.open(productMapper.selectAll());
- *     while (rs.next()) {
+ *     for (; rs.isValid(); rs.next()) {
  *         Product cur = rs.current().orElseThrow();
  *         // 处理当前记录...
  *     }
@@ -48,12 +53,17 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
 
     private final CacheRegion<T, ID> region;
     private final DataAccessor<T, ID> accessor;
+    private final VersionedDataAccessor<T, ID> versioned;
+    private Map<ID, SessionRow<T>> rows = new HashMap<>();
     private Cursor<ID> cursor;
+
+    private record SessionRow<T>(T entity, long expectedVersion) {
+    }
 
     public RecordSetSession(CacheRegion<T, ID> region, DataAccessor<T, ID> accessor) {
         this.region = region;
         this.accessor = accessor;
-        this.cursor = null;
+        this.versioned = accessor instanceof VersionedDataAccessor<T, ID> supported ? supported : null;
     }
 
     // ===================== START 操作 =====================
@@ -66,27 +76,19 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
      * @return 当前 RecordSetSession（支持链式调用）
      */
     public RecordSetSession<T, ID> start(ID id) {
-        Optional<T> cached = region.get(id);
-        T entity;
-        if (cached.isPresent()) {
-            entity = cached.get();
-            log.debug("[NexaCache-RS] START 缓存命中: region={}, id={}", region.getMeta().region(), id);
-        } else {
-            entity = accessor.findById(id)
-                    .orElseThrow(() -> new NexaCacheException(
-                            "START 失败：数据库中不存在 id=" + id + " 的记录"));
-            region.put(entity);
-            log.debug("[NexaCache-RS] START 从数据库加载: region={}, id={}", region.getMeta().region(), id);
-        }
-        this.cursor = new Cursor<>(id);
-        this.cursor.snapshot(id, entity);
+        T entity = region.getOrLoad(id, () -> accessor.findById(id))
+                .orElseThrow(() -> new NexaCacheException(
+                        "START 失败：数据库中不存在 id=" + id + " 的记录"));
+        Map<ID, SessionRow<T>> snapshot = new HashMap<>();
+        snapshot.put(id, snapshot(entity));
+        reset(new Cursor<>(id), snapshot);
         return this;
     }
 
     // ===================== OPEN 操作 =====================
 
     /**
-     * OPEN：将一批实体加载到缓存，并打开游标指向第一条记录。
+     * OPEN：将一批实体加载到会话，并打开游标指向第一条记录。
      * 通常与 Mapper 的 {@code selectAll()} 或条件查询配合使用。
      *
      * @param entities 实体列表
@@ -95,19 +97,17 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
     @SuppressWarnings("unchecked")
     public RecordSetSession<T, ID> open(List<T> entities) {
         if (entities == null || entities.isEmpty()) {
-            log.warn("[NexaCache-RS] OPEN 传入空列表，游标将处于 EOF 状态");
-            this.cursor = new Cursor<>(List.of());
+            reset(new Cursor<>(List.of()), new HashMap<>());
             return this;
         }
-        // 批量写入缓存
-        entities.forEach(region::put);
-        // 提取主键列表，建立游标
-        List<ID> idList = entities.stream()
-                .map(e -> (ID) region.getMeta().extractId(e))
-                .collect(Collectors.toList());
-        this.cursor = new Cursor<>(idList);
-        // 为每条记录记录版本快照
-        entities.forEach(e -> cursor.snapshot((ID) region.getMeta().extractId(e), e));
+        List<ID> idList = new ArrayList<>(entities.size());
+        Map<ID, SessionRow<T>> snapshot = new HashMap<>();
+        for (T entity : entities) {
+            ID id = (ID) region.getMeta().extractId(entity);
+            idList.add(id);
+            snapshot.put(id, snapshot(entity));
+        }
+        reset(new Cursor<>(idList), snapshot);
         log.info("[NexaCache-RS] OPEN 完成: region={}, 共 {} 条记录", region.getMeta().region(), entities.size());
         return this;
     }
@@ -124,24 +124,16 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
     // ===================== READ 操作 =====================
 
     /**
-     * READ：读取游标当前指向的记录（优先从缓存读取）。
+     * READ：读取会话快照中游标当前指向的记录。
      *
      * @return 当前记录的 Optional 包装
      */
-    @SuppressWarnings("unchecked")
     public Optional<T> current() {
         ensureNotClosed();
-        return cursor.currentId().flatMap(id -> {
-            Optional<T> cached = region.get(id);
-            if (cached.isPresent()) {
-                return cached;
-            }
-            // 缓存未命中（可能被驱逐），从数据库补查并回填
-            log.debug("[NexaCache-RS] current() 缓存未命中，从数据库补查: id={}", id);
-            Optional<T> fromDb = accessor.findById(id);
-            fromDb.ifPresent(region::put);
-            return fromDb;
-        });
+        if (cursor == null) {
+            return Optional.empty();
+        }
+        return cursor.currentId().map(rows::get).map(SessionRow::entity);
     }
 
     /**
@@ -208,8 +200,10 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
      */
     public T write(T entity) {
         ensureNotClosed();
-        accessor.insert(entity);
-        region.put(entity);
+        region.insert(() -> {
+            DataAccessor.requireSingleWrite(accessor.insert(entity), "INSERT");
+            return entity;
+        });
         log.debug("[NexaCache-RS] WRITE 完成: region={}", region.getMeta().region());
         return entity;
     }
@@ -217,10 +211,9 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
     // ===================== REWRITE 操作（含乐观锁） =====================
 
     /**
-     * REWRITE：更新当前游标指向的记录，内置乐观锁校验。
+     * REWRITE：按实体主键更新记录。
      *
-     * <p>框架会比对 {@link #start(Object)} 时记录的版本快照与当前缓存实体，
-     * 若期间有其他线程修改了该记录，将抛出 {@link java.util.ConcurrentModificationException}。
+     * <p>支持版本的适配器会在数据库中校验会话快照。未打开游标时使用实体的版本。
      *
      * @param entity 更新后的实体
      * @return 更新后的实体
@@ -231,20 +224,49 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
         ensureNotClosed();
         ID id = (ID) region.getMeta().extractId(entity);
 
-        // 乐观锁校验（cursor 为 null 时跳过，说明未经 start() 直接调用）
-        Optional<T> current = region.get(id);
-        if (cursor != null && current.isPresent() && !cursor.checkVersion(id, current.get())) {
-            throw new java.util.ConcurrentModificationException(
-                    "[NexaCache-RS] REWRITE 乐观锁冲突：记录 id=" + id + " 已被其他线程修改，请重新 START 后再操作");
+        SessionRow<T> row = rows.get(id);
+        if (versioned == null) {
+            region.update(id, () -> {
+                DataAccessor.requireSingleWrite(accessor.update(entity), "REWRITE id=" + id);
+                return entity;
+            });
+            if (row != null) {
+                rows.put(id, snapshot(entity));
+            }
+        } else {
+            rewriteVersioned(id, entity, row);
         }
-
-        accessor.update(entity);
-        region.evict(id);
-        region.put(entity);
-        // 更新版本快照（cursor 为 null 时跳过）
-        if (cursor != null) cursor.snapshot(id, entity);
+        closeOnRollback(cursor);
         log.debug("[NexaCache-RS] REWRITE 完成: region={}, id={}", region.getMeta().region(), id);
         return entity;
+    }
+
+    private void rewriteVersioned(ID id, T entity, SessionRow<T> row) {
+        boolean inTransaction = CacheTransactions.active();
+        long expectedVersion = row == null ? versioned.versionOf(entity) : row.expectedVersion();
+        T target = inTransaction ? versioned.copy(entity) : entity;
+        T updated = region.update(id, () -> {
+            int affected = versioned.updateIfVersion(target, expectedVersion);
+            if (affected == 0) {
+                throw new ConcurrentModificationException(
+                        "[NexaCache-RS] REWRITE 版本冲突或记录已删除：id=" + id);
+            }
+            DataAccessor.requireSingleWrite(affected, "REWRITE id=" + id);
+            return inTransaction ? target : versioned.copy(target);
+        });
+        long newVersion = versioned.versionOf(updated);
+        T visible = row == null ? null : versioned.copy(entity);
+        if (visible != null) {
+            rows.put(id, new SessionRow<>(visible, newVersion));
+        }
+        if (inTransaction) {
+            CacheTransactions.afterWorkCommit(() -> {
+                versioned.setCommittedVersion(entity, newVersion);
+                if (visible != null) {
+                    versioned.setCommittedVersion(visible, newVersion);
+                }
+            });
+        }
     }
 
     // ===================== DELETE 操作 =====================
@@ -257,8 +279,10 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
         ensureNotClosed();
         cursor.currentId().ifPresent(id -> {
             accessor.deleteById(id);
-            region.evict(id);
+            region.evictAfterCommit(id);
+            rows.remove(id);
             cursor.removeCurrent(); // 从游标 idList 中移除该条记录
+            closeOnRollback(cursor);
             log.debug("[NexaCache-RS] DELETE 完成: region={}, id={}", region.getMeta().region(), id);
         });
     }
@@ -271,7 +295,9 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
     public void deleteById(ID id) {
         ensureNotClosed();
         accessor.deleteById(id);
-        region.evict(id);
+        region.evictAfterCommit(id);
+        rows.remove(id);
+        closeOnRollback(cursor);
         log.debug("[NexaCache-RS] DELETE by id 完成: region={}, id={}", region.getMeta().region(), id);
     }
 
@@ -285,6 +311,7 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
     public void close() {
         if (cursor != null && cursor.getState() != CursorState.CLOSED) {
             cursor.close();
+            rows.clear();
             log.debug("[NexaCache-RS] CLOSE: region={}", region.getMeta().region());
         }
     }
@@ -320,6 +347,27 @@ public final class RecordSetSession<T, ID> implements AutoCloseable {
     }
 
     // ===================== 内部工具 =====================
+
+    private void reset(Cursor<ID> newCursor, Map<ID, SessionRow<T>> snapshot) {
+        rows = snapshot;
+        cursor = newCursor;
+        closeOnRollback(newCursor);
+    }
+
+    private SessionRow<T> snapshot(T entity) {
+        return versioned == null ? new SessionRow<>(entity, 0)
+                : new SessionRow<>(versioned.copy(entity), versioned.versionOf(entity));
+    }
+
+    private void closeOnRollback(Cursor<ID> openedCursor) {
+        if (openedCursor != null) {
+            CacheTransactions.afterRollback(() -> {
+                if (cursor == openedCursor) {
+                    close();
+                }
+            });
+        }
+    }
 
     private void ensureNotClosed() {
         if (cursor != null && cursor.getState() == CursorState.CLOSED) {

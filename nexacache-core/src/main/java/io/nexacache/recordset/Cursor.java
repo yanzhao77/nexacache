@@ -21,8 +21,7 @@ import java.util.Optional;
  *   <li>{@code size}：EOF（End Of File），游标越过最后一条记录</li>
  * </ul>
  *
- * <p>注意：OPEN 模式（{@code openAll/open}）初始位置为 BOF（-1），需调用 {@code next()} 移到第一条；
- * START 模式（{@code start}）初始位置直接为 0，可直接调用 {@code read()} 读取。
+ * <p>OPEN 和 START 模式都从第一条记录开始。
  *
  * @param <ID> 主键类型
  * @author azir
@@ -90,6 +89,8 @@ public final class Cursor<ID> {
         boolean valid = position >= 0 && position < idList.size();
         if (!valid && position >= idList.size()) {
             state = CursorState.EOF;
+        } else if (valid && state == CursorState.EOF) {
+            state = CursorState.OPEN;
         }
         return valid;
     }
@@ -104,7 +105,11 @@ public final class Cursor<ID> {
             position--;
         }
         boolean valid = position >= 0;
-        if (!valid) state = CursorState.EOF;
+        if (!valid) {
+            state = CursorState.EOF;
+        } else if (state == CursorState.EOF) {
+            state = CursorState.OPEN;
+        }
         return valid;
     }
 

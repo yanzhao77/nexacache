@@ -2,6 +2,7 @@ package io.nexacache.recordset;
 
 import io.nexacache.annotation.NexaEntity;
 import io.nexacache.annotation.NexaId;
+import io.nexacache.api.NexaTemplate;
 import io.nexacache.cache.CacheRegion;
 import io.nexacache.domain.EntityMeta;
 import io.nexacache.exception.NexaCacheException;
@@ -11,8 +12,12 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -77,6 +82,43 @@ class RecordSetSessionTest {
     @AfterEach
     void tearDown() {
         rs.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void insertShouldNotCacheRowDeletedBeforeInsertReturns(boolean useRecordSet) throws Exception {
+        var inserted = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var delayedAccessor = new InMemoryItemAccessor() {
+            @Override
+            public int insert(Item item) {
+                int rows = super.insert(item);
+                inserted.countDown();
+                try {
+                    assertTrue(finish.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                return rows;
+            }
+        };
+        var ops = new NexaTemplate.EntityOps<>(region, delayedAccessor);
+        var item = Item.builder().name("removed before cache fill").build();
+        try (var session = new RecordSetSession<>(region, delayedAccessor);
+             var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var result = executor.submit(() -> useRecordSet ? session.write(item) : ops.save(item));
+            try {
+                assertTrue(inserted.await(5, TimeUnit.SECONDS));
+                ops.deleteById(item.getId());
+            } finally {
+                finish.countDown();
+            }
+            result.get(5, TimeUnit.SECONDS);
+        }
+        assertTrue(delayedAccessor.findById(item.getId()).isEmpty());
+        assertFalse(ops.hasPointer(item.getId()));
+        assertTrue(ops.findById(item.getId()).isEmpty());
     }
 
     // ===================== START 操作测试 =====================

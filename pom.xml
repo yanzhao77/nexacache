@@ -129,8 +129,6 @@
                     <compilerArgs>
                         <!-- 保留方法参数名，供 Spring SpEL (#paramName) 正确解析 -->
                         <arg>-parameters</arg>
-                        <!-- 启用 JDK 25 预览特性（Structured Concurrency / Primitive Patterns）-->
-                        <arg>--enable-preview</arg>
                     </compilerArgs>
                     <!-- 显式配置 Lombok 作为 annotation processor，确保 JDK 25 下正常工作 -->
                     <annotationProcessorPaths>

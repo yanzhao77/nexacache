@@ -1,5 +1,7 @@
 package io.nexacache.spi;
 
+import io.nexacache.exception.NexaCacheException;
+
 import java.util.List;
 import java.util.Optional;
 
@@ -14,6 +16,12 @@ import java.util.Optional;
  * @since 1.0.0
  */
 public interface DataAccessor<T, ID> {
+
+    static void requireSingleWrite(int rows, String operation) {
+        if (rows != 1) {
+            throw NexaCacheException.dataAccess(operation + " 预期影响 1 行，实际影响 " + rows + " 行", null);
+        }
+    }
 
     /**
      * 根据主键查询单条记录。

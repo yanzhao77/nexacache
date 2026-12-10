@@ -4,8 +4,10 @@ import io.nexacache.domain.EntityMeta;
 import io.nexacache.exception.NexaCacheException;
 import io.nexacache.spi.DataAccessor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.lang.reflect.Method;
 import java.util.Arrays;
@@ -16,8 +18,7 @@ import java.util.Optional;
  * MyBatis 持久层适配器抽象基类。
  * 子类只需指定实体类型与 Mapper 接口，即可获得完整的 CRUD 能力。
  *
- * <p>设计思路：通过 MyBatis 的 {@link SqlSession} 直接调用 Mapper 方法，
- * 利用 {@link EntityMeta} 中的元数据构建 SQL 语句 ID，实现通用 CRUD。
+ * <p>通过 {@link SqlSessionTemplate} 调用 Mapper，加入当前 Spring 事务。
  *
  * <p><b>JDK 25 改造要点：</b>
  * <ul>
@@ -49,7 +50,7 @@ import java.util.Optional;
 @Slf4j
 public abstract class AbstractMyBatisAccessor<T, ID> implements DataAccessor<T, ID> {
 
-    private final SqlSessionFactory sqlSessionFactory;
+    private final SqlSessionTemplate sqlSession;
     private final Class<T> entityClass;
     private final Class<?> mapperClass;
     /** 实体元数据（JDK 25 Record，方法名已去掉 get 前缀） */
@@ -58,10 +59,17 @@ public abstract class AbstractMyBatisAccessor<T, ID> implements DataAccessor<T, 
     protected AbstractMyBatisAccessor(SqlSessionFactory sqlSessionFactory,
                                        Class<T> entityClass,
                                        Class<?> mapperClass) {
-        this.sqlSessionFactory = sqlSessionFactory;
+        this(new SqlSessionTemplate(sqlSessionFactory), entityClass, mapperClass);
+    }
+
+    protected AbstractMyBatisAccessor(SqlSessionTemplate sqlSession,
+                                      Class<T> entityClass,
+                                      Class<?> mapperClass) {
+        this.sqlSession = sqlSession;
         this.entityClass = entityClass;
         this.mapperClass = mapperClass;
         this.meta = EntityMeta.of(entityClass);
+        AdapterQueryCache.install(sqlSession.getConfiguration());
         // JDK 15+ Text Blocks：多行日志更清晰
         log.info("""
                 [NexaCache-MyBatis] 初始化 MyBatis 适配器:
@@ -76,9 +84,10 @@ public abstract class AbstractMyBatisAccessor<T, ID> implements DataAccessor<T, 
 
     @Override
     public Optional<T> findById(ID id) {
-        try (SqlSession session = sqlSessionFactory.openSession()) {
-            Object mapper = session.getMapper(mapperClass);
-            T result = invokeMapper(mapper, "selectById", id);
+        try {
+            clearLocalCacheOnSavepointRollback();
+            Object mapper = sqlSession.getMapper(mapperClass);
+            T result = AdapterQueryCache.read(() -> invokeMapper(mapper, "selectById", id));
             return Optional.ofNullable(result);
         } catch (NexaCacheException e) {
             throw e;
@@ -91,9 +100,10 @@ public abstract class AbstractMyBatisAccessor<T, ID> implements DataAccessor<T, 
 
     @Override
     public List<T> findAll() {
-        try (SqlSession session = sqlSessionFactory.openSession()) {
-            Object mapper = session.getMapper(mapperClass);
-            return invokeMapper(mapper, "selectAll");
+        try {
+            clearLocalCacheOnSavepointRollback();
+            Object mapper = sqlSession.getMapper(mapperClass);
+            return AdapterQueryCache.read(() -> invokeMapper(mapper, "selectAll"));
         } catch (NexaCacheException e) {
             throw e;
         } catch (Exception e) {
@@ -102,10 +112,33 @@ public abstract class AbstractMyBatisAccessor<T, ID> implements DataAccessor<T, 
         }
     }
 
+    private void clearLocalCacheOnSavepointRollback() {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.isSynchronizationActive()) {
+            return;
+        }
+        SqlSessionFactory factory = sqlSession.getSqlSessionFactory();
+        boolean registered = TransactionSynchronizationManager.getSynchronizations().stream()
+                .anyMatch(sync -> sync instanceof SavepointCacheCleanup cleanup && cleanup.factory() == factory);
+        if (!registered) {
+            TransactionSynchronizationManager.registerSynchronization(new SavepointCacheCleanup(factory, sqlSession));
+        }
+    }
+
+    private record SavepointCacheCleanup(SqlSessionFactory factory, SqlSessionTemplate session)
+            implements TransactionSynchronization {
+        @Override
+        public void savepointRollback(Object savepoint) {
+            if (TransactionSynchronizationManager.hasResource(factory)) {
+                session.clearCache();
+            }
+        }
+    }
+
     @Override
     public int insert(T entity) {
-        try (SqlSession session = sqlSessionFactory.openSession(true)) {
-            Object mapper = session.getMapper(mapperClass);
+        try {
+            Object mapper = sqlSession.getMapper(mapperClass);
             int rows = (int) invokeMapper(mapper, "insert", entity);
             log.debug("[NexaCache-MyBatis] INSERT {} 影响行数: {}", entityClass.getSimpleName(), rows);
             return rows;
@@ -119,8 +152,8 @@ public abstract class AbstractMyBatisAccessor<T, ID> implements DataAccessor<T, 
 
     @Override
     public int update(T entity) {
-        try (SqlSession session = sqlSessionFactory.openSession(true)) {
-            Object mapper = session.getMapper(mapperClass);
+        try {
+            Object mapper = sqlSession.getMapper(mapperClass);
             int rows = (int) invokeMapper(mapper, "updateById", entity);
             log.debug("[NexaCache-MyBatis] UPDATE {} 影响行数: {}", entityClass.getSimpleName(), rows);
             return rows;
@@ -134,8 +167,8 @@ public abstract class AbstractMyBatisAccessor<T, ID> implements DataAccessor<T, 
 
     @Override
     public int deleteById(ID id) {
-        try (SqlSession session = sqlSessionFactory.openSession(true)) {
-            Object mapper = session.getMapper(mapperClass);
+        try {
+            Object mapper = sqlSession.getMapper(mapperClass);
             int rows = (int) invokeMapper(mapper, "deleteById", id);
             log.debug("[NexaCache-MyBatis] DELETE {} id={} 影响行数: {}", entityClass.getSimpleName(), id, rows);
             return rows;

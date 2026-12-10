@@ -3,6 +3,7 @@ package io.nexacache.demo.service;
 import io.nexacache.annotation.NexaCacheEvict;
 import io.nexacache.annotation.NexaCacheable;
 import io.nexacache.api.NexaTemplate;
+import io.nexacache.demo.config.ProductAccessor;
 import io.nexacache.demo.entity.Product;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -27,6 +28,7 @@ import java.util.Optional;
 public class ProductService {
 
     private final NexaTemplate nexaTemplate;
+    private final ProductAccessor productAccessor;
 
     // ==================== 注解方式 ====================
 
@@ -36,7 +38,7 @@ public class ProductService {
     @NexaCacheable(region = "product", key = "#id")
     public Optional<Product> findById(Long id) {
         log.info("【DB查询】findById: id={}", id);
-        return nexaTemplate.opsForEntity(Product.class).findById(id);
+        return productAccessor.findById(id).map(productAccessor::copy);
     }
 
     /**
@@ -71,10 +73,7 @@ public class ProductService {
      * 查询所有商品（直接查库，不走缓存）。
      */
     public List<Product> findAll() {
-        return nexaTemplate.opsForEntity(Product.class)
-                .findById(0L) // 仅演示，实际通过 accessor 查全部
-                .map(List::of)
-                .orElse(List.of());
+        return productAccessor.findAll();
     }
 
     /**
@@ -82,7 +81,7 @@ public class ProductService {
      */
     public void warmUp(List<Product> products) {
         NexaTemplate.EntityOps<Product, Long> ops = nexaTemplate.opsForEntity(Product.class);
-        products.forEach(ops::load);
+        ops.warmUp(products);
         log.info("[NexaCache] 预热完成，共加载 {} 条商品到缓存", products.size());
     }
 

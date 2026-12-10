@@ -24,8 +24,18 @@ public interface ProductMapper {
     @Options(useGeneratedKeys = true, keyProperty = "id", keyColumn = "id")
     int insert(Product product);
 
-    @Update("UPDATE product SET name=#{name}, price=#{price}, stock=#{stock}, category=#{category} WHERE id=#{id}")
+    @Update("""
+            UPDATE product SET name=#{name}, price=#{price}, stock=#{stock}, category=#{category}, version=version+1
+            WHERE id=#{id}
+            """)
     int updateById(Product product);
+
+    @Update("""
+            UPDATE product SET name=#{product.name}, price=#{product.price}, stock=#{product.stock},
+                               category=#{product.category}, version=version+1
+            WHERE id=#{product.id} AND version=#{expectedVersion}
+            """)
+    int updateIfVersion(@Param("product") Product product, @Param("expectedVersion") long expectedVersion);
 
     @Delete("DELETE FROM product WHERE id = #{id}")
     int deleteById(Long id);

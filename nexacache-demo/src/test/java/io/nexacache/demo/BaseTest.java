@@ -1,6 +1,7 @@
 package io.nexacache.demo;
 
 import io.nexacache.api.NexaTemplate;
+import io.nexacache.demo.config.ProductSchema;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -21,19 +22,14 @@ public abstract class BaseTest {
     @Autowired
     protected NexaTemplate nexaTemplate;
 
+    @Autowired
+    protected ProductSchema productSchema;
+
     @BeforeEach
     void setUp() {
         // 每次测试前清空缓存，防止跨测试数据污染
         nexaTemplate.clearAll();
         jdbcTemplate.execute("DROP TABLE IF EXISTS product");
-        jdbcTemplate.execute("""
-                CREATE TABLE product (
-                    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name     TEXT    NOT NULL,
-                    price    REAL    NOT NULL,
-                    stock    INTEGER NOT NULL DEFAULT 0,
-                    category TEXT
-                )
-                """);
+        productSchema.initialize();
     }
 }

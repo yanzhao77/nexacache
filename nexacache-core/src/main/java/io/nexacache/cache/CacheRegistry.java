@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.UnaryOperator;
 
 /**
  * 全局缓存注册表，负责管理所有 {@link CacheRegion} 的生命周期。
@@ -80,6 +81,16 @@ public class CacheRegistry {
     public <T, ID> CacheRegion<T, ID> getRegion(Class<T> entityClass) {
         EntityMeta<T> meta = EntityMeta.of(entityClass);
         return getRegion(meta.region());
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> void configureCopier(Class<T> entityClass, UnaryOperator<T> copier) {
+        if (entityClass.isAnnotationPresent(NexaEntity.class)) {
+            CacheRegion<?, ?> region = regionMap.get(EntityMeta.of(entityClass).region());
+            if (region != null && region.getMeta().entityClass() == entityClass) {
+                ((CacheRegion<T, ?>) region).configureCopier(copier);
+            }
+        }
     }
 
     /**
